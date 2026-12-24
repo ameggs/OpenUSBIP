@@ -6,6 +6,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Held while sharing so the Wi-Fi radio stays in its high-performance
+         state (no power-save buffering) and the CPU does not suspend when the
+         screen turns off mid-transfer. Both directly affect stream latency. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- The export service runs in the foreground so Android does not kill it
          mid-transfer while a client has a device attached. -->

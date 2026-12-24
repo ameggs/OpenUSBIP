@@ -259,6 +259,56 @@ data class CmdSubmit(
     }
 }
 
+/** One entry of an isochronous URB's packet list: `usbip_iso_packet_descriptor`. */
+data class IsoPacketDescriptor(
+    val offset: Int,
+    val length: Int,
+    val actualLength: Int,
+    val status: Int,
+) {
+    fun encodeInto(buf: ByteBuffer) {
+        buf.putU32(offset)
+        buf.putU32(length)
+        buf.putU32(actualLength)
+        buf.putU32(status)
+    }
+}
+
+/**
+ * One packet of an incoming isochronous CMD_SUBMIT.
+ *
+ * [offset] is the packet's start inside the client's transfer buffer and
+ * [length] the bytes it asked for. The client also sends actual_length and
+ * status fields on submit; they carry nothing we need and are dropped.
+ */
+data class IsoPacketRequest(val offset: Int, val length: Int)
+
+/** Decode the per-packet descriptor array of CMD_SUBMIT (16 bytes each). */
+fun decodeIsoPacketRequests(bytes: ByteArray): List<IsoPacketRequest> {
+    require(bytes.size % Protocol.ISO_PACKET_DESCRIPTOR_SIZE == 0) {
+        "iso descriptor array size ${bytes.size} is not a multiple of " +
+            Protocol.ISO_PACKET_DESCRIPTOR_SIZE
+    }
+    val count = bytes.size / Protocol.ISO_PACKET_DESCRIPTOR_SIZE
+    val buf = Wire.reader(bytes)
+    val requests = ArrayList<IsoPacketRequest>(count)
+    repeat(count) {
+        val offset = buf.getU32()
+        val length = buf.getU32()
+        buf.getU32() // actual_length: submit-side value, unused
+        buf.getU32() // status: submit-side value, unused
+        requests += IsoPacketRequest(offset, length)
+    }
+    return requests
+}
+
+/** Encode a RET_SUBMIT's descriptor array; IN payload, if any, precedes it. */
+fun encodeIsoPacketDescriptors(packets: List<IsoPacketDescriptor>): ByteArray {
+    val buf = Wire.buffer(packets.size * Protocol.ISO_PACKET_DESCRIPTOR_SIZE)
+    packets.forEach { it.encodeInto(buf) }
+    return buf.array()
+}
+
 /** USBIP_RET_SUBMIT: our answer to one URB. */
 data class RetSubmit(
     val seqnum: Int,
@@ -271,9 +321,7 @@ data class RetSubmit(
     val numberOfPackets: Int = 0,
     val errorCount: Int = 0,
 ) {
-    /** The 48-byte header. Any IN payload is written separately after it. */
-    fun encode(): ByteArray {
-        val buf = Wire.buffer(Protocol.URB_HEADER_SIZE)
+    private fun encodeHeaderInto(buf: ByteBuffer) {
         BasicHeader(Protocol.RET_SUBMIT, seqnum, devid, direction, ep).encodeInto(buf)
         buf.putU32(status)
         buf.putU32(actualLength)
@@ -281,6 +329,28 @@ data class RetSubmit(
         buf.putU32(numberOfPackets)
         buf.putU32(errorCount)
         buf.putPadding(8)
+    }
+
+    /** The 48-byte header. Any IN payload is written separately after it. */
+    fun encode(): ByteArray {
+        val buf = Wire.buffer(Protocol.URB_HEADER_SIZE)
+        encodeHeaderInto(buf)
+        return buf.array()
+    }
+
+    /**
+     * Header followed by one descriptor per isochronous packet.
+     *
+     * The client reads number_of_packets descriptors straight after the
+     * header (there is no IN payload when actual_length is zero) and rejects
+     * the URB unless the count matches its NumberOfPackets.
+     */
+    fun encodeWithIso(packets: List<IsoPacketDescriptor>): ByteArray {
+        val buf = Wire.buffer(
+            Protocol.URB_HEADER_SIZE + packets.size * Protocol.ISO_PACKET_DESCRIPTOR_SIZE,
+        )
+        encodeHeaderInto(buf)
+        packets.forEach { it.encodeInto(buf) }
         return buf.array()
     }
 

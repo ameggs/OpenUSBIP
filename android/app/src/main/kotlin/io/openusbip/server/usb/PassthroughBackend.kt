@@ -8,9 +8,18 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.util.Log
 import io.openusbip.server.BuildConfig
+import io.openusbip.server.iso.IsoFrameClock
+import io.openusbip.server.iso.IsoOutPacer
+import io.openusbip.server.iso.IsoStats
+import io.openusbip.server.iso.IsoTuning
+import io.openusbip.server.iso.IsoUrbChannel
+import io.openusbip.server.iso.Usbfs
+import io.openusbip.server.net.IsoOutcome
+import io.openusbip.server.net.IsoPacketOutcome
 import io.openusbip.server.net.UrbResult
 import io.openusbip.server.net.UsbBackend
 import io.openusbip.server.protocol.CmdSubmit
+import io.openusbip.server.protocol.IsoPacketRequest
 import io.openusbip.server.protocol.UsbipDevice
 
 /**
@@ -38,6 +47,27 @@ class PassthroughBackend(
 
     private var connection: UsbDeviceConnection? = null
 
+    /** Isochronous channel over the connection's usbfs fd; created on first iso URB. */
+    private val isoLock = Any()
+    private var isoChannel: IsoUrbChannel? = null
+
+    /**
+     * Delays forwarded isochronous OUT URBs by [IsoTuning.cushionMs] and
+     * releases them to the kernel one audio URB at a time, smoothing the
+     * bursts the PC-side shim produces into a steady controller feed.
+     */
+    private val isoOutPacer = IsoOutPacer(
+        cushionNs = { IsoTuning.cushionMs * 1_000_000L },
+        submit = { job ->
+            submitIsoKernel(
+                job.seq, job.endpointAddress, job.lengths, job.data, job.onKernelResult,
+            )
+        },
+    )
+
+    /** Single worker for interrupt IN polling so the reader thread never blocks on it. */
+    private var interruptInExecutor: java.util.concurrent.ExecutorService? = null
+
     /**
      * The device's own descriptor blob: device descriptor followed by the
      * configuration descriptor and its children.
@@ -57,18 +87,43 @@ class PassthroughBackend(
     /** Which interface owns each endpoint, so a halt can be cleared on it. */
     private val owningInterface = HashMap<Int, UsbInterface>()
 
-    override fun open() {
-        if (connection != null) return
+    /** Isochronous endpoint address -> (interface number, alternate setting). */
+    private val isoAltOf = HashMap<Int, Pair<Int, Int>>()
+
+    /** Last alternate setting this session selected per interface number. */
+    private val activeAlt = HashMap<Int, Int>()
+
+    override fun open(): Boolean {
+        if (connection != null) return true
 
         val conn = usbManager.openDevice(usbDevice)
         if (conn == null) {
             Log.e(TAG, "could not open ${usbDevice.deviceName}; permission not granted?")
-            return
+            return false
         }
         connection = conn
+        // The registry keeps this backend across sessions; close() stopped the
+        // OUT pacer at the end of the previous one, so re-arm it here.
+        isoOutPacer.reset()
 
         for (i in 0 until usbDevice.interfaceCount) {
             val iface = usbDevice.getInterface(i)
+            // Learn every isochronous endpoint's alternate setting up front.
+            // The client may never send SET_INTERFACE as a control URB (it can
+            // be handled inside the client's own USB stack), so submitIso has
+            // to be able to select the alt setting itself.
+            for (e in 0 until iface.endpointCount) {
+                val ep = iface.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC) {
+                    isoAltOf[ep.address] = iface.id to iface.alternateSetting
+                    IsoStats.event(
+                        "iso map ep=0x%02x -> iface=%d alt=%d maxPacket=%d interval=%d".format(
+                            ep.address, iface.id, iface.alternateSetting,
+                            ep.maxPacketSize, ep.interval,
+                        ),
+                    )
+                }
+            }
             // force=true detaches whatever kernel driver already holds it.
             // Without this a stick Android has mounted cannot be exported.
             if (conn.claimInterface(iface, true)) {
@@ -92,9 +147,19 @@ class PassthroughBackend(
             "opened ${usbDevice.deviceName}: ${claimed.size} interface(s), " +
                 "${endpoints.size} endpoint(s), ${rawDescriptors.size} descriptor bytes",
         )
+        return true
     }
 
     override fun close() {
+        // Stop the OUT pacer before tearing the channel down, so no job can
+        // reach a closed channel and no callback fires after close.
+        isoOutPacer.close()
+        val channel = synchronized(isoLock) { isoChannel.also { isoChannel = null } }
+        runCatching { channel?.close() }
+        val executor = synchronized(isoLock) {
+            interruptInExecutor.also { interruptInExecutor = null }
+        }
+        runCatching { executor?.shutdownNow() }
         val conn = connection ?: return
         claimed.forEach { runCatching { conn.releaseInterface(it) } }
         claimed.clear()
@@ -124,6 +189,379 @@ class PassthroughBackend(
         }
     }
 
+    override fun submitAsync(
+        cmd: CmdSubmit,
+        outData: ByteArray?,
+        onDone: (UrbResult) -> Unit,
+    ): Boolean {
+        if (cmd.isIsochronous || cmd.isControl || !cmd.header.isIn) return false
+        val conn = connection ?: return false
+        val endpoint = endpoints[key(cmd.header.ep, UsbConstants.USB_DIR_IN)] ?: return false
+        if (endpoint.type != UsbConstants.USB_ENDPOINT_XFER_INT) return false
+        val executor = synchronized(isoLock) {
+            interruptInExecutor ?: java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread({
+                    runCatching {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    }
+                    r.run()
+                }, "openusbip-int-in").apply { isDaemon = true }
+            }.also { interruptInExecutor = it }
+        }
+        return try {
+            executor.execute {
+                val result = try {
+                    dataTransfer(conn, cmd, outData)
+                } catch (e: Exception) {
+                    Log.w(TAG, "interrupt IN ep${cmd.header.ep} failed", e)
+                    UrbResult.stall()
+                }
+                try {
+                    onDone(result)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "interrupt IN reply failed", t)
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "interrupt IN rejected", e)
+            false
+        }
+    }
+
+    // --- isochronous URBs via usbfs ---------------------------------------
+
+    /**
+     * Hand an isochronous URB to the kernel's async usbfs queue.
+     *
+     * Android's `UsbDeviceConnection` has no API for these, but the fd it
+     * wraps does accept them (see [IsoUrbChannel]). The Android-facing
+     * endpoint table is not used: the kernel validates the endpoint address
+     * against the active alternate setting itself, and rejects with -ENOENT
+     * if the host has not selected it yet.
+     */
+    override fun submitIso(
+        cmd: CmdSubmit,
+        outData: ByteArray?,
+        packets: List<IsoPacketRequest>,
+        onComplete: (IsoOutcome) -> Unit,
+    ): Boolean {
+        val conn = connection
+        if (conn == null) {
+            onComplete(failureOutcome(packets, cmd.header.isIn, -19))
+            return true
+        }
+        if (!Usbfs.available) return false   // old quiet-success fallback
+
+        val channel = synchronized(isoLock) {
+            isoChannel ?: runCatching { IsoUrbChannel(conn.fileDescriptor) }
+                .onFailure { Log.w(TAG, "could not create iso channel", it) }
+                .getOrNull()
+                ?.also { isoChannel = it }
+        }
+        if (channel == null) return false
+
+        val n = packets.size
+        if (n < 1 || n > MAX_ISO_PACKETS) {
+            Log.w(TAG, "iso URB with $n packets refused (usbfs limit $MAX_ISO_PACKETS)")
+            onComplete(failureOutcome(packets, cmd.header.isIn, -22))
+            return true
+        }
+        var total = 0L
+        for (p in packets) {
+            if (p.offset < 0 || p.length < 0 || p.length > MAX_ISO_PACKET_BYTES) {
+                onComplete(failureOutcome(packets, cmd.header.isIn, -22))
+                return true
+            }
+            total += p.length
+        }
+        if (total > MAX_ISO_TRANSFER_BYTES) {
+            onComplete(failureOutcome(packets, cmd.header.isIn, -22))
+            return true
+        }
+
+        val isIn = cmd.header.isIn
+        val endpointAddress = (cmd.header.ep and 0x0F) or (if (isIn) 0x80 else 0)
+
+        // Make sure the phone's kernel has selected the alt setting that owns
+        // this iso endpoint. Android enumerated every interface at alt 0, and
+        // if the PC handled SET_INTERFACE inside its own driver no control URB
+        // ever reached us; usbfs then rejects every SUBMITURB with -ENOENT.
+        val tA = System.nanoTime()
+        ensureIsoAlt(conn, endpointAddress)
+        val tB = System.nanoTime()
+
+        IsoStats.add(if (isIn) "iso.cmd.in" else "iso.cmd.out")
+        IsoStats.add("iso.cmd.bytes", total)
+        IsoStats.eventFirst(
+            "submit.$endpointAddress",
+            3,
+        ) {
+            "iso submit ep=0x%02x n=%d total=%d firstLen=%d".format(
+                endpointAddress, n, total, packets.firstOrNull()?.length ?: -1,
+            )
+        }
+
+        val lengths = IntArray(n) { packets[it].length }
+        val data = if (isIn) null else compactOutData(outData, packets, total.toInt())
+        val tC = System.nanoTime()
+        IsoStats.add("iso.ensure.us", (tB - tA) / 1000)
+        IsoStats.add("iso.prep.us", (tC - tB) / 1000)
+
+        // Kernel completion bookkeeping. For OUT it only feeds diagnostics
+        // because the client has already been answered (see early ack below);
+        // for IN the payload arrives here and must still be returned.
+        fun recordKernelResult(result: IsoUrbChannel.Result) {
+            IsoStats.add("iso.done")
+            IsoStats.add("iso.done.bytes", result.actualLength.toLong())
+            IsoStats.add(if (result.status == 0) "iso.done.ok" else "iso.done.err.${result.status}")
+            var badPackets = 0
+            var movedPackets = 0
+            for (i in 0 until n) {
+                if (result.packetStatuses[i] != 0) badPackets++
+                if (result.packetActualLengths[i] > 0) movedPackets++
+            }
+            IsoStats.add("iso.pkt.total", n.toLong())
+            IsoStats.add("iso.pkt.bad", badPackets.toLong())
+            IsoStats.add("iso.pkt.moved", movedPackets.toLong())
+            IsoStats.eventFirst(
+                "done.$endpointAddress",
+                4,
+            ) {
+                "iso done ep=0x%02x urbStatus=%d actual=%d pkts=%d badPkts=%d".format(
+                    endpointAddress, result.status, result.actualLength, n, badPackets,
+                )
+            }
+        }
+
+        val onKernelResult: (IsoUrbChannel.Result) -> Unit = { result ->
+            recordKernelResult(result)
+            if (isIn) {
+                val outcomes = ArrayList<IsoPacketOutcome>(n)
+                for (i in 0 until n) {
+                    outcomes += IsoPacketOutcome(
+                        offset = packets[i].offset,
+                        length = packets[i].length,
+                        actualLength = result.packetActualLengths[i],
+                        status = result.packetStatuses[i],
+                    )
+                }
+                onComplete(
+                    IsoOutcome(
+                        status = result.status,
+                        actualLength = result.actualLength,
+                        startFrame = IsoFrameClock.next(),
+                        errorCount = result.errorCount,
+                        packets = outcomes,
+                        data = result.data,
+                    ),
+                )
+            }
+        }
+
+        if (!isIn) {
+            // Acknowledge an OUT URB BEFORE handing it to the kernel. The
+            // client keeps only one URB in flight, so every microsecond this
+            // thread spends before the reply is charged directly to the
+            // audio pacing budget (~5 ms per URB). The kernel write itself
+            // does not change what the reply reports, and doing it after the
+            // reply lets the next request be processed while this URB is
+            // still being queued -- removing the SUBMITURB cost (~0.4 ms)
+            // from the client's round trip.
+            IsoStats.add("iso.early.ack")
+            val tE = System.nanoTime()
+            onComplete(
+                IsoOutcome(
+                    status = 0,
+                    actualLength = total.toInt(),
+                    startFrame = IsoFrameClock.next(),
+                    errorCount = 0,
+                    packets = packets.map {
+                        IsoPacketOutcome(it.offset, it.length, it.length, 0)
+                    },
+                    data = null,
+                ),
+            )
+            IsoStats.add("iso.ack.us", (System.nanoTime() - tE) / 1000)
+        }
+
+        if (isIn) {
+            val ret = submitIsoKernel(
+                cmd.header.seqnum, endpointAddress, lengths, data, onKernelResult,
+            )
+            if (ret < 0) onComplete(failureOutcome(packets, isIn, ret))
+        } else {
+            val job = IsoOutPacer.Job(
+                seq = cmd.header.seqnum,
+                endpointAddress = endpointAddress,
+                lengths = lengths,
+                data = data,
+                onKernelResult = onKernelResult,
+            )
+            // Enqueue first: returns false when the cushion is 0 or the
+            // pacer is shut down, in which case submit directly as before.
+            if (isoOutPacer.enqueue(job)) {
+                IsoStats.add("iso.out.pacer.queued")
+            } else {
+                submitIsoKernel(
+                    cmd.header.seqnum, endpointAddress, lengths, data, onKernelResult,
+                )
+            }
+        }
+        return true
+    }
+
+    /**
+     * Hand one isochronous URB to usbfs, with the alt-setting retry.
+     *
+     * Returns 0 on success or the negative errno from the channel. Runs on
+     * the connection thread for IN and on the pacer thread for OUT.
+     */
+    private fun submitIsoKernel(
+        seq: Int,
+        endpointAddress: Int,
+        lengths: IntArray,
+        data: ByteArray?,
+        onKernelResult: (IsoUrbChannel.Result) -> Unit,
+    ): Int {
+        val conn = connection
+        val channel = synchronized(isoLock) { isoChannel }
+        if (conn == null || channel == null) {
+            IsoStats.add("iso.kernel.submit.err.19")
+            IsoStats.add("iso.kernel.submit.drop")
+            return -19
+        }
+        val t0 = System.nanoTime()
+        var ret = channel.submit(seq, endpointAddress, lengths, data, onKernelResult)
+        IsoStats.add("iso.chan.us", (System.nanoTime() - t0) / 1000)
+        if (ret == -2) {
+            // Something (usually an interface release/claim from halt
+            // recovery) put the kernel's altsetting back to 0 without our
+            // bookkeeping noticing. Re-select it and retry once; if the
+            // retry also fails the caller gets the error as usual.
+            IsoStats.add("iso.kernel.submit.retry")
+            ensureIsoAlt(conn, endpointAddress, force = true)
+            ret = channel.submit(seq, endpointAddress, lengths, data, onKernelResult)
+        }
+        if (ret < 0) {
+            IsoStats.add("iso.kernel.submit.err.${-ret}")
+            IsoStats.eventFirst(
+                "kerr.$endpointAddress.${-ret}",
+                5,
+            ) {
+                "iso kernel submit ep=0x%02x failed: $ret".format(endpointAddress)
+            }
+            if (DEBUG) Log.d(TAG, "iso submit ep=0x%02x failed: $ret".format(endpointAddress))
+            // For OUT the client was already acknowledged; the kernel
+            // dropped this chunk, which shows up as an audio underrun.
+            IsoStats.add("iso.kernel.submit.drop")
+        } else {
+            IsoStats.add("iso.kernel.submit.ok")
+        }
+        return ret
+    }
+
+    /**
+     * Select the alternate setting that owns [endpointAddress] when needed.
+     *
+     * Android exposes no isochronous endpoints at the default alt 0, and
+     * usbfs resolves `USBDEVFS_SUBMITURB` endpoints against its recorded
+     * cur_altsetting. A client that services SET_INTERFACE in its own driver
+     * never asks the device over USB/IP, so the alt setting has to be applied
+     * here before the first iso URB of a stream.
+     */
+    private fun ensureIsoAlt(conn: UsbDeviceConnection, endpointAddress: Int, force: Boolean = false) {
+        val mapping = synchronized(isoLock) { isoAltOf[endpointAddress] } ?: return
+        val interfaceNumber = mapping.first
+        val alt = mapping.second
+        val current = synchronized(isoLock) { activeAlt[interfaceNumber] ?: 0 }
+        if (!force && current == alt) return
+
+        val fd = conn.fileDescriptor
+        if (fd < 0) {
+            IsoStats.add("iso.alt.auto.fd")
+            return
+        }
+        val rc = Usbfs.setInterface(fd, interfaceNumber, alt)
+        if (rc == 0) {
+            synchronized(isoLock) { activeAlt[interfaceNumber] = alt }
+            IsoStats.add("iso.alt.auto.ok")
+            IsoStats.event(
+                "auto SET_INTERFACE iface=$interfaceNumber alt=$alt (ep=0x%02x) -> 0"
+                    .format(endpointAddress),
+            )
+        } else {
+            IsoStats.add("iso.alt.auto.err.${-rc}")
+            IsoStats.eventFirst(
+                "alt.err.$interfaceNumber.$alt",
+                5,
+            ) {
+                "auto SET_INTERFACE iface=$interfaceNumber alt=$alt (ep=0x%02x) -> $rc"
+                    .format(endpointAddress)
+            }
+        }
+    }
+
+    override fun discardIso(seqnum: Int): Boolean {
+        // Still buffered by the cushion pacer: nothing reached the kernel yet.
+        if (isoOutPacer.cancel(seqnum)) return true
+        val channel = synchronized(isoLock) { isoChannel } ?: return false
+        return channel.discard(seqnum)
+    }
+
+    /**
+     * Re-pack the client's OUT payload into the compact form usbfs expects.
+     *
+     * USB/IP descriptors carry offsets into the client's transfer buffer,
+     * which may have gaps between packets. usbfs recomputes offsets as the
+     * cumulative sum of lengths, so packet bytes must be copied back to back.
+     */
+    private fun compactOutData(
+        outData: ByteArray?,
+        packets: List<IsoPacketRequest>,
+        total: Int,
+    ): ByteArray {
+        val out = ByteArray(total)
+        val src = outData ?: return out
+        // Common case (host packs the descriptors back to back): the client
+        // buffer is already the compact form, so avoid copying it per URB.
+        var contiguous = src.size >= total
+        var expected = 0
+        if (contiguous) {
+            for (p in packets) {
+                if (p.offset != expected) {
+                    contiguous = false
+                    break
+                }
+                expected += p.length
+            }
+        }
+        if (contiguous) return if (src.size == total) src else src.copyOf(total)
+        var dst = 0
+        for (p in packets) {
+            if (p.length == 0) continue
+            if (p.offset in src.indices) {
+                val available = minOf(p.length, src.size - p.offset)
+                System.arraycopy(src, p.offset, out, dst, available)
+            }
+            dst += p.length
+        }
+        return out
+    }
+
+    private fun failureOutcome(
+        packets: List<IsoPacketRequest>,
+        isIn: Boolean,
+        status: Int,
+    ): IsoOutcome = IsoOutcome(
+        status = status,
+        actualLength = 0,
+        startFrame = 0,
+        errorCount = packets.size,
+        packets = packets.map { IsoPacketOutcome(it.offset, it.length, 0, status) },
+        data = if (isIn) ByteArray(0) else null,
+    )
+
     // --- endpoint 0 -------------------------------------------------------
 
     private fun controlTransfer(
@@ -141,14 +579,69 @@ class PassthroughBackend(
         val length = le16(setup, 6)
 
         val isIn = (requestType and 0x80) != 0
+        IsoStats.add("ctl.%02x.%02x".format(requestType, request))
+        if (request == REQ_SET_INTERFACE || request == 0x0A) {
+            IsoStats.eventFirst(
+                "ctlreq.$request.$index.$value",
+                4,
+            ) {
+                "ctl type=0x%02x req=0x%02x value=%d index=%d len=%d".format(
+                    requestType, request, value, index, length,
+                )
+            }
+        }
 
         // Endpoint halt recovery, which needs more than forwarding.
         if (requestType == RECIPIENT_ENDPOINT_OUT && request == REQ_CLEAR_FEATURE &&
             value == FEATURE_ENDPOINT_HALT
         ) {
+            // Isochronous endpoints cannot halt (USB 2.0 9.4.5 / 5.6.4); the
+            // bus stack suppresses this request for them on real hardware.
+            // The client still emits one per URB, and every millisecond spent
+            // on the wire here is charged to the next iso submission because
+            // the connection services commands in order. Acknowledge locally.
+            val number = index and 0x0F
+            val direction = if (index and 0x80 != 0) UsbConstants.USB_DIR_IN else UsbConstants.USB_DIR_OUT
+            if (endpoints[key(number, direction)]?.type == UsbConstants.USB_ENDPOINT_XFER_ISOC) {
+                IsoStats.add("ctl.clearhalt.iso.local")
+                return UrbResult.OK
+            }
             conn.controlTransfer(requestType, request, value, index, null, 0, TIMEOUT_MS)
             clearHalt(index)
             return UrbResult.OK
+        }
+
+        // Standard SET_INTERFACE must go through USBDEVFS_SETINTERFACE, not
+        // just be forwarded: the control request switches the device, but
+        // usbfs keeps its own cur_altsetting at 0, so every isochronous
+        // submission afterwards fails with -ENOENT. The ioctl updates that
+        // bookkeeping and reserves bandwidth on the host controller.
+        if ((requestType and 0x60) == 0x00 && request == REQ_SET_INTERFACE && !isIn) {
+            val fd = conn.fileDescriptor
+            if (fd >= 0 && Usbfs.available) {
+                val set = Usbfs.setInterface(fd, index and 0xFF, value and 0xFF)
+                if (set == 0) {
+                    synchronized(isoLock) { activeAlt[index and 0xFF] = value and 0xFF }
+                    IsoStats.add("ctl.setintf.ok")
+                    IsoStats.event(
+                        "SET_INTERFACE iface=${index and 0xFF} alt=${value and 0xFF} (usbfs) -> 0",
+                    )
+                    Log.i(
+                        TAG,
+                        "SET_INTERFACE iface=${index and 0xFF} alt=${value and 0xFF} (usbfs)",
+                    )
+                    return UrbResult.OK
+                }
+                IsoStats.add("ctl.setintf.err.${-set}")
+                IsoStats.event(
+                    "SET_INTERFACE iface=${index and 0xFF} alt=${value and 0xFF} (usbfs) -> $set",
+                )
+                Log.w(
+                    TAG,
+                    "usbfs SETINTERFACE(iface=${index and 0xFF}, alt=${value and 0xFF}) " +
+                        "failed: $set; falling back to control transfer",
+                )
+            }
         }
 
         // Standard device requests are answered here, not on the wire. See
@@ -213,10 +706,33 @@ class PassthroughBackend(
             UsbConstants.USB_DIR_OUT
         }
         val iface = owningInterface[key(number, direction)] ?: return false
+        IsoStats.eventFirst("clearhalt.$number", 4) {
+            "CLEAR_FEATURE halt ep=0x%02x -> iface=%d".format(endpointAddress, iface.id)
+        }
+
+        // Isochronous endpoints cannot halt, and releasing/re-claiming their
+        // interface makes the USB core call usb_set_interface(alt=0): that
+        // kills every in-flight iso URB, drops the bandwidth reservation and
+        // leaves all later submissions failing with -ENOENT. Just forward the
+        // request.
+        val endpoint = endpoints[key(number, direction)]
+        if (endpoint?.type == UsbConstants.USB_ENDPOINT_XFER_ISOC) {
+            IsoStats.eventFirst("clearhalt.iso.$number", 3) {
+                "CLEAR_FEATURE halt on iso ep=0x%02x (not reclaiming)".format(endpointAddress)
+            }
+            return conn.controlTransfer(
+                RECIPIENT_ENDPOINT_OUT, REQ_CLEAR_FEATURE, FEATURE_ENDPOINT_HALT,
+                endpointAddress, null, 0, TIMEOUT_MS,
+            ) >= 0
+        }
 
         return runCatching {
             conn.releaseInterface(iface)
             conn.claimInterface(iface, true)
+            // usb_unbind_interface() resets the interface to alt 0; forget
+            // what we thought was selected so the next iso URB re-applies it.
+            synchronized(isoLock) { activeAlt.remove(iface.id) }
+            true
         }.onFailure { Log.w(TAG, "clearHalt failed for ep$number", it) }
             .getOrDefault(false)
             .also { Log.i(TAG, "cleared halt on endpoint 0x%02x -> $it".format(endpointAddress)) }
@@ -247,6 +763,7 @@ class PassthroughBackend(
         cmd: CmdSubmit,
         outData: ByteArray?,
     ): UrbResult {
+        IsoStats.add("xfer." + (if (cmd.header.isIn) "in" else "out") + ".ep" + cmd.header.ep)
         val direction =
             if (cmd.header.isIn) UsbConstants.USB_DIR_IN else UsbConstants.USB_DIR_OUT
         val endpoint = endpoints[key(cmd.header.ep, direction)]
@@ -272,7 +789,12 @@ class PassthroughBackend(
             val wanted = cmd.transferBufferLength
             val buffer = ByteArray(maxOf(wanted, packet))
 
+            val startedNs = System.nanoTime()
             val moved = conn.bulkTransfer(endpoint, buffer, buffer.size, TIMEOUT_MS)
+            IsoStats.add(
+                "xfer.in.ep${cmd.header.ep}.ms",
+                (System.nanoTime() - startedNs) / 1_000_000,
+            )
             if (DEBUG) {
                 Log.d(
                     TAG,
@@ -336,6 +858,16 @@ class PassthroughBackend(
         private const val REQ_GET_DESCRIPTOR = 0x06
         private const val REQ_GET_CONFIGURATION = 0x08
         private const val REQ_SET_CONFIGURATION = 0x09
+        private const val REQ_SET_INTERFACE = 0x0B
+
+        /** usbfs refuses more than 128 packets in one URB. */
+        private const val MAX_ISO_PACKETS = IsoUrbChannel.MAX_PACKETS
+
+        /** Same 96 KiB per-packet cap usbfs enforces. */
+        private const val MAX_ISO_PACKET_BYTES = 98304
+
+        /** Sanity cap for one transfer buffer, matching the channel's guard. */
+        private const val MAX_ISO_TRANSFER_BYTES = 1L shl 20
 
         private const val DESC_DEVICE = 0x01
         private const val DESC_CONFIGURATION = 0x02

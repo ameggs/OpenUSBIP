@@ -58,8 +58,11 @@ class DeviceRegistry {
     fun claim(busid: String, client: String): UsbBackend? = synchronized(lock) {
         val entry = entries[busid] ?: return null
         if (entry.claimedBy != null) return null
+        // open() fails when the device behind this entry is gone (a stale
+        // entry left over from a re-enumeration). Refuse the import instead
+        // of claiming it and answering every later URB with -ENODEV.
+        if (!entry.backend.open()) return null
         entry.claimedBy = client
-        entry.backend.open()
         return entry.backend
     }
 

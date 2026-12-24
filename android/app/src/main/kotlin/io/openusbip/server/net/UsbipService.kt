@@ -16,6 +16,9 @@ import android.os.Environment
 import android.os.IBinder
 import android.util.Log
 import io.openusbip.server.MainActivity
+import io.openusbip.server.iso.IsoFrameClock
+import io.openusbip.server.iso.IsoStats
+import io.openusbip.server.iso.IsoTuning
 import io.openusbip.server.protocol.Protocol
 import io.openusbip.server.storage.FileBlockDevice
 import io.openusbip.server.mtp.MtpBackend
@@ -38,6 +41,8 @@ class UsbipService : Service() {
 
     private var server: UsbipServer? = null
     private val registry = DeviceRegistry()
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private var cpuLock: android.os.PowerManager.WakeLock? = null
 
     /** Busids currently offered as passthrough, so we do not add them twice. */
     private val passthroughBusids = mutableSetOf<String>()
@@ -67,6 +72,13 @@ class UsbipService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "onCreate")
+        // Diagnostics live in the app's external files directory so they can
+        // be read (and the frame-sync anchor written) with plain adb even on
+        // non-debuggable builds, where `run-as` is unavailable.
+        val diagDir = getExternalFilesDir(null) ?: filesDir
+        IsoStats.start(File(diagDir, "iso_stats.txt"))
+        IsoFrameClock.start(diagDir)
+        IsoTuning.start(diagDir)
         createNotificationChannel()
     }
 
@@ -94,6 +106,7 @@ class UsbipService : Service() {
 
     private fun startSharing() {
         if (server != null) return
+        acquireTransferLocks()
 
         try {
             // The virtual disk lives in app-specific external storage, so it
@@ -155,9 +168,41 @@ class UsbipService : Service() {
             Log.e(TAG, "failed to start sharing", e)
             lastError = "${e.javaClass.simpleName}: ${e.message}"
             isRunning = false
+            releaseTransferLocks()
             publish()
             updateNotification("Failed to start")
         }
+    }
+
+    /**
+     * Keep the Wi-Fi radio out of power-save and the CPU awake while serving.
+     * Isochronous audio runs in a one-transfer-in-flight request/response loop,
+     * so every millisecond of radio or scheduler latency is missing audio.
+     */
+    @Suppress("DEPRECATION")
+    private fun acquireTransferLocks() {
+        runCatching {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val wl = wifi.createWifiLock(
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "openusbip:stream",
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire()
+            wifiLock = wl
+
+            val power = applicationContext.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            val cl = power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "openusbip:stream")
+            cl.setReferenceCounted(false)
+            cl.acquire()
+            cpuLock = cl
+        }.onFailure { Log.w(TAG, "could not hold transfer locks", it) }
+    }
+
+    private fun releaseTransferLocks() {
+        runCatching { wifiLock?.release() }
+        wifiLock = null
+        runCatching { cpuLock?.release() }
+        cpuLock = null
     }
 
     /**
@@ -167,7 +212,23 @@ class UsbipService : Service() {
      * only after the user approves it.
      */
     private fun refreshUsbDevices() {
-        for ((usbDevice, wireDevice) in usbHost.exportableDevices()) {
+        val attached = usbHost.exportableDevices()
+        val attachedBusids = attached.mapTo(HashSet()) { it.second.busid }
+
+        // Reconcile rather than only add. A device that resets or
+        // re-enumerates comes back with a new device number, and so a new
+        // busid; if the detach broadcast is missed (or arrives out of order)
+        // the old busid stayed offered forever. Attaching that stale entry
+        // produced a ghost device on the client and looked like a
+        // disconnect, and the client's device list showed the same
+        // controller twice.
+        for (busid in passthroughBusids - attachedBusids) {
+            passthroughBusids.remove(busid)
+            registry.remove(busid)
+            Log.i(TAG, "withdrew stale device $busid")
+        }
+
+        for ((usbDevice, wireDevice) in attached) {
             val busid = wireDevice.busid
             if (passthroughBusids.contains(busid)) continue
 
@@ -213,6 +274,7 @@ class UsbipService : Service() {
         server?.stop()
         server = null
         registry.clear()
+        releaseTransferLocks()
         isRunning = false
         publish()
     }

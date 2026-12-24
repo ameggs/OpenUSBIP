@@ -1,6 +1,7 @@
 package io.openusbip.server
 
 import android.Manifest
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -8,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
@@ -21,9 +23,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import io.openusbip.server.iso.IsoProbe
 import io.openusbip.server.net.UsbipService
 import io.openusbip.server.protocol.Protocol
 import io.openusbip.server.usb.UsbHost
+import java.io.File
 
 /**
  * Single-screen control panel: start or stop sharing, and see what is shared.
@@ -36,8 +40,27 @@ class MainActivity : AppCompatActivity() {
     private lateinit var usbHost: UsbHost
     private lateinit var container: LinearLayout
 
+    /** Last isochronous probe report, shown in the UI and saved under files/. */
+    private var probeReport: String? = null
+    private var probeBusy = false
+    private var probePendingDevice: UsbDevice? = null
+
     private val usbChangeReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) = render()
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_PROBE_PERMISSION) {
+                val device: UsbDevice? =
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) ?: probePendingDevice
+                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                probePendingDevice = null
+                if (granted && device != null) {
+                    startProbe(device)
+                } else {
+                    finishProbe("USB permission denied")
+                }
+                return
+            }
+            render()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,18 +77,24 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
 
         requestNotificationPermissionIfNeeded()
-        maybeAutoStart(intent)
+        probeReport = runCatching {
+            File(filesDir, PROBE_FILE).takeIf { it.exists() }?.readText()
+        }.getOrNull()
+        if (savedInstanceState == null) maybeAutoStart(intent)
         render()
     }
 
     override fun onStart() {
         super.onStart()
-        registerReceiver(
+        ContextCompat.registerReceiver(
+            this,
             usbChangeReceiver,
             IntentFilter().apply {
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                addAction(ACTION_PROBE_PERMISSION)
             },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         // Redraw whenever the service's state moves.
         UsbipService.onStateChanged = { runOnUiThread { render() } }
@@ -89,12 +118,15 @@ class MainActivity : AppCompatActivity() {
      * storage over the network without the user touching anything.
      */
     private fun maybeAutoStart(intent: Intent?) {
-        if (!BuildConfig.DEBUG) return
+        if (!BuildConfig.AUTOSTART) return
         if (intent?.getBooleanExtra(EXTRA_AUTOSTART, false) == true) {
             UsbipService.start(this)
         }
         if (intent?.getBooleanExtra(EXTRA_AUTOSTOP, false) == true) {
             UsbipService.stop(this)
+        }
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_RUN_ISO_PROBE, false) == true) {
+            container.post { requestProbe() }
         }
     }
 
@@ -212,7 +244,7 @@ class MainActivity : AppCompatActivity() {
                     body(
                         "${UsbHost.describe(device)}\n" +
                             "  busid ${usbip.busid}   interfaces ${usbip.numInterfaces}\n" +
-                            "  passthrough not implemented yet",
+                            "  OTG passthrough (experimental)",
                         mono = true,
                     )
                 }
@@ -220,11 +252,93 @@ class MainActivity : AppCompatActivity() {
         }
 
         divider()
+
+        heading("Isochronous transfer probe (experimental)")
+        body(
+            "Tests raw USBDEVFS_SUBMITURB(ISO) on the controller's audio OUT " +
+                "endpoint through JNA, bypassing UsbDeviceConnection. Plug the " +
+                "controller into this tablet and detach it from any PC client first.",
+        )
+        button(if (probeBusy) "Probe running..." else "Run iso probe") {
+            if (!probeBusy) requestProbe()
+        }
+        probeReport?.let { body(it.trimEnd(), mono = true) }
+
+        divider()
         body(
             "USB/IP has no authentication or encryption. Anyone who can reach " +
                 "this phone on port ${Protocol.DEFAULT_PORT} can attach these devices, " +
                 "and traffic is in the clear. Use it on a trusted network or over a VPN.",
         )
+    }
+
+    // --- isochronous probe ------------------------------------------------
+
+    private fun requestProbe() {
+        if (probeBusy) return
+        val devices = usbHost.attachedDevices()
+        val target = IsoProbe.findTarget(devices)
+        if (target == null) {
+            finishProbe(
+                "No USB device with an isochronous endpoint is attached.\n" +
+                    "Attached: " +
+                    (if (devices.isEmpty()) "none" else devices.joinToString { UsbHost.describe(it) }),
+            )
+            return
+        }
+        if (!usbHost.hasPermission(target)) {
+            probePendingDevice = target
+            probeBusy = true
+            probeReport = "Waiting for USB permission..."
+            render()
+            val pending = PendingIntent.getBroadcast(
+                this,
+                1,
+                Intent(ACTION_PROBE_PERMISSION).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            try {
+                (getSystemService(Context.USB_SERVICE) as UsbManager)
+                    .requestPermission(target, pending)
+            } catch (t: Throwable) {
+                finishProbe("requestPermission failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+            return
+        }
+        startProbe(target)
+    }
+
+    private fun startProbe(device: UsbDevice) {
+        probeBusy = true
+        probeReport = "Probe running..."
+        render()
+        val outFile = File(filesDir, PROBE_FILE)
+        Thread({
+            val collected = StringBuilder()
+            runCatching { outFile.writeText("") }
+            val emit: (String) -> Unit = { text ->
+                synchronized(collected) { collected.append(text).append('\n') }
+                runCatching { outFile.appendText(text + "\n") }
+            }
+            try {
+                IsoProbe.run(this, device, emit)
+            } catch (t: Throwable) {
+                emit("PROBE CRASHED: ${t.javaClass.name}: ${t.message}")
+            }
+            val finalReport = synchronized(collected) { collected.toString() }
+            probeReport = finalReport
+            runOnUiThread {
+                probeBusy = false
+                render()
+            }
+        }, "iso-probe").start()
+    }
+
+    private fun finishProbe(message: String) {
+        probeBusy = false
+        probeReport = message
+        runCatching { File(filesDir, PROBE_FILE).writeText(message + "\n") }
+        render()
     }
 
     /** Actual blocks used, which for a sparse image is far less than length. */
@@ -303,5 +417,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_AUTOSTART = "autostart"
         const val EXTRA_AUTOSTOP = "autostop"
+        const val EXTRA_RUN_ISO_PROBE = "run_iso_probe"
+        const val ACTION_PROBE_PERMISSION = "io.openusbip.server.PROBE_USB_PERMISSION"
+        const val PROBE_FILE = "iso_probe.txt"
     }
 }

@@ -1,7 +1,34 @@
 package io.openusbip.server.net
 
 import io.openusbip.server.protocol.CmdSubmit
+import io.openusbip.server.protocol.IsoPacketRequest
 import io.openusbip.server.protocol.UsbipDevice
+
+/**
+ * One packet's outcome inside an isochronous URB, in the same order and with
+ * the same [offset]/[length] the client described on submit.
+ */
+data class IsoPacketOutcome(
+    val offset: Int,
+    val length: Int,
+    val actualLength: Int,
+    val status: Int,
+)
+
+/**
+ * Completion of one isochronous URB.
+ *
+ * [actualLength] is the total moved; [data] carries the IN payload compacted
+ * in packet order (no per-packet padding), or is null/empty for OUT.
+ */
+class IsoOutcome(
+    val status: Int,
+    val actualLength: Int,
+    val startFrame: Int = 0,
+    val errorCount: Int = 0,
+    val packets: List<IsoPacketOutcome>,
+    val data: ByteArray? = null,
+)
 
 /**
  * The outcome of servicing one URB.
@@ -68,9 +95,65 @@ interface UsbBackend {
      */
     fun submit(cmd: CmdSubmit, outData: ByteArray?): UrbResult
 
+    /**
+     * Offload a blocking transfer to a worker thread.
+     *
+     * Returns true when the backend took the request and will invoke
+     * [onDone] exactly once, from any thread; the server replies then instead
+     * of blocking its connection reader. Returns false for anything the
+     * backend handles synchronously (or does not want to offload).
+     *
+     * Needed for interrupt IN polling: a full-speed/high-speed HID report
+     * only arrives every few milliseconds, and waiting for it inline on the
+     * connection thread stalls the reads of unrelated isochronous URBs on
+     * the same device.
+     */
+    fun submitAsync(
+        cmd: CmdSubmit,
+        outData: ByteArray?,
+        onDone: (UrbResult) -> Unit,
+    ): Boolean = false
+
+    /**
+     * Queue one isochronous URB.
+     *
+     * Returns true when the backend took responsibility for it and will call
+     * [onComplete] exactly once (possibly before this returns, possibly from
+     * another thread). Returning false means the backend cannot do
+     * isochronous transfers at all; the server then answers with a quiet
+     * zero-length success instead, which keeps older clients alive.
+     *
+     * Default implementations return false, so synthesised devices keep the
+     * old behaviour without knowing isochronous transfers exist.
+     */
+    fun submitIso(
+        cmd: CmdSubmit,
+        outData: ByteArray?,
+        packets: List<IsoPacketRequest>,
+        onComplete: (IsoOutcome) -> Unit,
+    ): Boolean = false
+
+    /**
+     * Ask to cancel a pending isochronous URB by its USB/IP seqnum.
+     *
+     * Returns true when the URB was still pending and cancellation was
+     * requested; its completion still arrives through the original callback
+     * with a cancelled status. Returns false when there is nothing pending
+     * (already complete or unknown) -- the server then answers the unlink
+     * immediately.
+     */
+    fun discardIso(seqnum: Int): Boolean = false
+
     /** Called when a client detaches or the connection drops. */
     fun close() {}
 
-    /** Called when a client successfully imports this device. */
-    fun open() {}
+    /**
+     * Called when a client successfully imports this device.
+     *
+     * Returns false if the device could not actually be opened. A claim must
+     * fail in that case rather than hand out a session whose every transfer
+     * will return -ENODEV: the client would enumerate a ghost device that
+     * appears and then fails, which looks exactly like a disconnect.
+     */
+    fun open(): Boolean = true
 }
