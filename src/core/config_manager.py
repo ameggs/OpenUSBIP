@@ -41,6 +41,12 @@ class AppConfig:
     minimize_to_tray: bool = False
     show_notifications: bool = True
 
+    # Local low-latency proxy: the GUI starts pc/usbip_proxy.py in-process and
+    # routes attach through 127.0.0.1 so isochronous OUT (audio/haptics) keeps
+    # its real-time cadence regardless of the server's network RTT.
+    local_proxy_enabled: bool = True
+    local_proxy_listen: str = "127.0.0.1:3240"
+
     # Manual servers
     manual_servers: list[dict[str, Any]] | None = None
 

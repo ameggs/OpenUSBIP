@@ -24,7 +24,12 @@ analysis = Analysis(
     [ENTRY],
     pathex=[common.REPO_ROOT],
     binaries=[],
-    datas=common.DATAS,
+    datas=common.DATAS + [
+        # The GUI runs this shim in-process so isochronous OUT traffic keeps
+        # its real-time cadence; without it shipped as a data file a frozen
+        # build has no pc/ directory to load.
+        (os.path.join(common.REPO_ROOT, "pc", "usbip_proxy.py"), "pc"),
+    ],
     hiddenimports=common.HIDDEN_IMPORTS,
     hookspath=[],
     hooksconfig={},

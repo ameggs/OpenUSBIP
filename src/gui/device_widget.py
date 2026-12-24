@@ -279,6 +279,30 @@ class DeviceListWidget(QWidget):
             on_error=lambda msg: self._on_attach_finished((False, msg)),
         )
 
+    def _failure_message(self, action: str, message: str) -> str:
+        """Explain the real failure instead of always blaming privileges.
+
+        The previous dialog appended "Make sure you have administrator/root
+        privileges." to every failure, so a command timeout or a busy device
+        looked like a permissions problem even in an elevated GUI.
+        """
+        text = (message or "Unknown error").strip()
+        low = text.lower()
+        hint = ""
+        if "timed out" in low:
+            hint = (
+                "\n\nThe USB/IP command timed out. Check the server and the "
+                "local low-latency proxy, then try again."
+            )
+        elif any(k in low for k in (
+            "administrator", "privilege", "elevat",
+            "access is denied", "permission", "fopen",
+        )):
+            hint = "\n\nThis operation needs administrator/root privileges."
+        elif any(k in low for k in ("busy", "in use", "already attached")):
+            hint = "\n\nThe device is already in use. Detach it first."
+        return f"Failed to {action} device:\n\n{text}{hint}"
+
     def _on_attach_finished(self, outcome):
         """Report the result of a background attach."""
         self.setEnabled(True)
@@ -295,8 +319,7 @@ class DeviceListWidget(QWidget):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to attach device:\n\n{message}\n\n"
-                "Make sure you have administrator/root privileges.",
+                self._failure_message("attach", message),
             )
 
     def refresh_attached_devices(self):
@@ -392,8 +415,7 @@ class DeviceListWidget(QWidget):
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Failed to detach device:\n\n{message}\n\n"
-                "Make sure you have administrator/root privileges.",
+                self._failure_message("detach", message),
             )
 
 
