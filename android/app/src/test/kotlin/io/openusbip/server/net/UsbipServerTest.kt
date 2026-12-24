@@ -1,6 +1,7 @@
 package io.openusbip.server.net
 
 import io.openusbip.server.protocol.CmdSubmit
+import io.openusbip.server.protocol.IsoPacketRequest
 import io.openusbip.server.protocol.OpHeader
 import io.openusbip.server.protocol.Protocol
 import io.openusbip.server.protocol.UsbipDevice
@@ -16,8 +17,10 @@ import org.junit.Test
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * End-to-end tests for the server, driven over a real loopback socket with
@@ -30,12 +33,28 @@ import java.util.concurrent.TimeUnit
  */
 class UsbipServerTest {
 
+    data class IsoSubmit(
+        val cmd: CmdSubmit,
+        val outData: ByteArray?,
+        val packets: List<IsoPacketRequest>,
+    )
+
     /** Records what it was asked to do and returns canned answers. */
     private class FakeBackend(
         busid: String = "1-4",
+        private val canOpen: Boolean = true,
+        private val isoReply: ((
+            CmdSubmit,
+            ByteArray?,
+            List<IsoPacketRequest>,
+            (IsoOutcome) -> Unit,
+        ) -> Boolean)? = null,
+        private val discard: (Int) -> Boolean = { false },
         private val reply: (CmdSubmit, ByteArray?) -> UrbResult = { _, _ -> UrbResult.OK },
     ) : UsbBackend {
         val submissions = mutableListOf<Pair<CmdSubmit, ByteArray?>>()
+        val isoSubmissions = mutableListOf<IsoSubmit>()
+        val discards = mutableListOf<Int>()
         var opened = 0
         var closed = 0
 
@@ -62,7 +81,23 @@ class UsbipServerTest {
             return reply(cmd, outData)
         }
 
-        override fun open() { opened++ }
+        override fun submitIso(
+            cmd: CmdSubmit,
+            outData: ByteArray?,
+            packets: List<IsoPacketRequest>,
+            onComplete: (IsoOutcome) -> Unit,
+        ): Boolean {
+            isoSubmissions += IsoSubmit(cmd, outData, packets)
+            val handler = isoReply ?: return false
+            return handler(cmd, outData, packets, onComplete)
+        }
+
+        override fun discardIso(seqnum: Int): Boolean {
+            discards += seqnum
+            return discard(seqnum)
+        }
+
+        override fun open(): Boolean { opened++; return canOpen }
         override fun close() { closed++ }
     }
 
@@ -135,6 +170,69 @@ class UsbipServerTest {
         val actual = buf.int
         assertEquals(Protocol.RET_SUBMIT, command)
         return Triple(seqnum, status, actual)
+    }
+
+    private fun isoDescriptors(vararg pairs: Pair<Int, Int>): ByteArray {
+        val buf = Wire.buffer(pairs.size * Protocol.ISO_PACKET_DESCRIPTOR_SIZE)
+        for ((offset, length) in pairs) {
+            buf.putInt(offset)
+            buf.putInt(length)
+            buf.putInt(0)      // actual_length (submit side, ignored)
+            buf.putInt(0)      // status (submit side, ignored)
+        }
+        return buf.array()
+    }
+
+    private data class ReplyHeader(
+        val command: Int,
+        val seqnum: Int,
+        val status: Int,
+        val actualLength: Int,
+        val startFrame: Int,
+        val numberOfPackets: Int,
+        val errorCount: Int,
+    )
+
+    private fun readReplyHeader(input: InputStream): ReplyHeader {
+        val buf = Wire.reader(Wire.readExactly(input, Protocol.URB_HEADER_SIZE))
+        val command = buf.int
+        val seqnum = buf.int
+        buf.int      // devid
+        buf.int      // direction
+        buf.int      // ep
+        val status = buf.int
+        val actual = buf.int
+        val startFrame = buf.int
+        val packets = buf.int
+        val errors = buf.int
+        return ReplyHeader(command, seqnum, status, actual, startFrame, packets, errors)
+    }
+
+    private data class Descriptor(
+        val offset: Int,
+        val length: Int,
+        val actualLength: Int,
+        val status: Int,
+    )
+
+    private fun readDescriptors(input: InputStream, count: Int): List<Descriptor> {
+        val buf = Wire.reader(
+            Wire.readExactly(input, count * Protocol.ISO_PACKET_DESCRIPTOR_SIZE),
+        )
+        return List(count) {
+            Descriptor(buf.int, buf.int, buf.int, buf.int)
+        }
+    }
+
+    private fun readRetUnlink(input: InputStream): Triple<Int, Int, Int> {
+        val buf = Wire.reader(Wire.readExactly(input, Protocol.URB_HEADER_SIZE))
+        val command = buf.int
+        val seqnum = buf.int
+        buf.int
+        buf.int
+        buf.int
+        val status = buf.int
+        return Triple(command, seqnum, status)
     }
 
     // --- DEVLIST ---------------------------------------------------------
@@ -213,6 +311,27 @@ class UsbipServerTest {
             assertTrue(header.status != Protocol.ST_OK)
             // No device record must follow a failure.
             assertEquals(-1, input.read())
+        }
+    }
+
+    @Test
+    fun `import fails when the backend cannot be opened`() {
+        val backend = FakeBackend(canOpen = false)
+        registry.add(backend)
+        server.start()
+
+        connect().use { socket ->
+            sendImport(DataOutputStream(socket.getOutputStream()), "1-4")
+
+            val input = socket.getInputStream()
+            val header = OpHeader.decode(Wire.readExactly(input, Protocol.OP_HEADER_SIZE))
+            assertEquals(Protocol.OP_REP_IMPORT, header.code)
+            assertTrue(header.status != Protocol.ST_OK)
+            // No device record must follow a failure.
+            assertEquals(-1, input.read())
+            assertEquals(1, backend.opened)
+            // A failed open must not leave the device claimed.
+            assertNull(registry.holderOf("1-4"))
         }
     }
 
@@ -389,9 +508,12 @@ class UsbipServerTest {
     }
 
     @Test
-    fun `an isochronous urb is refused and its payload still consumed`() {
-        // Android cannot do isochronous. The reply must be an error, and the
-        // OUT payload must still be drained or the stream desynchronises.
+    fun `an isochronous urb is answered empty and its descriptors consumed`() {
+        // Android cannot do isochronous, but usbip-win2 treats a short reply
+        // as a broken request. Drain the payload and the per-packet
+        // descriptors, then answer success with one empty descriptor each, so
+        // the audio interface goes quiet instead of tearing the device down.
+        // (Leaving the descriptors unread shifted every later message.)
         val backend = FakeBackend()
         registry.add(backend)
         server.start()
@@ -399,23 +521,245 @@ class UsbipServerTest {
         connect().use { socket ->
             importAndGetStreams(socket)
             val out = socket.getOutputStream()
+            val input = socket.getInputStream()
             out.write(
                 submitHeader(
                     seqnum = 7, direction = Protocol.DIR_OUT, ep = 3, length = 16, packets = 4,
                 ),
             )
             out.write(ByteArray(16))
+            out.write(ByteArray(4 * Protocol.ISO_PACKET_DESCRIPTOR_SIZE))
             out.flush()
 
-            val (seq, status, _) = readRetSubmit(socket.getInputStream())
+            val (seq, status, actual) = readRetSubmit(input)
             assertEquals(7, seq)
-            assertTrue("isochronous must fail", status != 0)
+            assertEquals("isochronous must not fail", 0, status)
+            assertEquals(0, actual)
+            val descriptors = Wire.readExactly(input, 4 * Protocol.ISO_PACKET_DESCRIPTOR_SIZE)
+            assertEquals(64, descriptors.size)
+            assertTrue("no packet may carry data", descriptors.all { it == 0.toByte() })
             assertTrue("backend must not see an iso urb", backend.submissions.isEmpty())
 
             // The stream must still be usable.
             out.write(submitHeader(seqnum = 8, direction = Protocol.DIR_IN, ep = 1, length = 4))
             out.flush()
-            assertEquals(8, readRetSubmit(socket.getInputStream()).first)
+            assertEquals(8, readRetSubmit(input).first)
+        }
+    }
+
+    @Test
+    fun `an iso IN completion carries payload then descriptors`() {
+        val submitted = CountDownLatch(1)
+        val complete = AtomicReference<(IsoOutcome) -> Unit>()
+        val backend = FakeBackend(
+            isoReply = { _, _, _, onComplete ->
+                complete.set(onComplete)
+                submitted.countDown()
+                true
+            },
+        )
+        registry.add(backend)
+        server.start()
+
+        connect().use { socket ->
+            importAndGetStreams(socket)
+            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+
+            // IN iso: header followed directly by the descriptors.
+            out.write(
+                submitHeader(
+                    seqnum = 21, direction = Protocol.DIR_IN, ep = 2, length = 16, packets = 2,
+                ),
+            )
+            out.write(isoDescriptors(0 to 8, 8 to 8))
+            out.flush()
+
+            assertTrue("submission should reach the backend", submitted.await(2, TimeUnit.SECONDS))
+
+            // While the iso URB is still in flight the reader thread keeps
+            // serving ordinary URBs: an iso submit must never block it.
+            out.write(submitHeader(seqnum = 22, direction = Protocol.DIR_IN, ep = 1, length = 4))
+            out.flush()
+            val sync = readReplyHeader(input)
+            assertEquals(Protocol.RET_SUBMIT, sync.command)
+            assertEquals(22, sync.seqnum)
+            assertEquals(0, sync.status)
+
+            // Complete the iso URB from another thread, like the reaper does.
+            val outcome = IsoOutcome(
+                status = 0,
+                actualLength = 5,
+                startFrame = 7,
+                errorCount = 0,
+                packets = listOf(
+                    IsoPacketOutcome(offset = 0, length = 8, actualLength = 2, status = 0),
+                    IsoPacketOutcome(offset = 8, length = 8, actualLength = 3, status = 0),
+                ),
+                data = byteArrayOf(1, 2, 3, 4, 5),
+            )
+            Thread { complete.get()(outcome) }.apply { start(); join(2000) }
+
+            val reply = readReplyHeader(input)
+            assertEquals(Protocol.RET_SUBMIT, reply.command)
+            assertEquals(21, reply.seqnum)
+            assertEquals(0, reply.status)
+            assertEquals(5, reply.actualLength)
+            assertEquals(7, reply.startFrame)
+            assertEquals(2, reply.numberOfPackets)
+            assertEquals(0, reply.errorCount)
+
+            // Layout: compact payload first, then one descriptor per packet
+            // carrying the client's original offsets.
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5), Wire.readExactly(input, 5))
+            val descriptors = readDescriptors(input, 2)
+            assertEquals(0, descriptors[0].offset)
+            assertEquals(8, descriptors[1].offset)
+            assertEquals(8, descriptors[0].length)
+            assertEquals(2, descriptors[0].actualLength)
+            assertEquals(3, descriptors[1].actualLength)
+            assertEquals(0, descriptors[0].status)
+            assertEquals(0, descriptors[1].status)
+
+            assertEquals(
+                listOf(IsoPacketRequest(0, 8), IsoPacketRequest(8, 8)),
+                backend.isoSubmissions[0].packets,
+            )
+        }
+    }
+
+    @Test
+    fun `an iso OUT urb passes payload and descriptors to the backend`() {
+        val backend = FakeBackend(
+            isoReply = { _, _, packets, onComplete ->
+                // Synchronous completion from inside submitIso: the server
+                // must already have registered the URB before calling out.
+                onComplete(
+                    IsoOutcome(
+                        status = 0,
+                        actualLength = 8,
+                        startFrame = 0,
+                        errorCount = 0,
+                        packets = packets.map {
+                            IsoPacketOutcome(it.offset, it.length, it.length, 0)
+                        },
+                        data = null,
+                    ),
+                )
+                true
+            },
+        )
+        registry.add(backend)
+        server.start()
+
+        val payload = ByteArray(12) { (it + 1).toByte() }
+        connect().use { socket ->
+            importAndGetStreams(socket)
+            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+            out.write(
+                submitHeader(
+                    seqnum = 30, direction = Protocol.DIR_OUT, ep = 1, length = 12, packets = 2,
+                ),
+            )
+            out.write(payload)
+            out.write(isoDescriptors(0 to 4, 8 to 4))
+            out.flush()
+
+            val reply = readReplyHeader(input)
+            assertEquals(Protocol.RET_SUBMIT, reply.command)
+            assertEquals(30, reply.seqnum)
+            assertEquals(0, reply.status)
+            assertEquals(8, reply.actualLength)
+            assertEquals(2, reply.numberOfPackets)
+
+            // OUT has no IN payload: descriptors follow the header directly.
+            val descriptors = readDescriptors(input, 2)
+            assertEquals(0, descriptors[0].offset)
+            assertEquals(8, descriptors[1].offset)
+            assertEquals(4, descriptors[0].actualLength)
+            assertEquals(4, descriptors[1].actualLength)
+
+            assertEquals(1, backend.isoSubmissions.size)
+            val sent = backend.isoSubmissions[0]
+            assertArrayEquals(payload, sent.outData)
+            assertEquals(
+                listOf(IsoPacketRequest(0, 4), IsoPacketRequest(8, 4)),
+                sent.packets,
+            )
+            assertTrue("iso must not go through the synchronous path", backend.submissions.isEmpty())
+        }
+    }
+
+    @Test
+    fun `unlinking a pending iso urb defers the answer to its completion`() {
+        val submitted = CountDownLatch(1)
+        val complete = AtomicReference<(IsoOutcome) -> Unit>()
+        val backend = FakeBackend(
+            isoReply = { _, _, _, onComplete ->
+                complete.set(onComplete)
+                submitted.countDown()
+                true
+            },
+            discard = { true },
+        )
+        registry.add(backend)
+        server.start()
+
+        connect().use { socket ->
+            importAndGetStreams(socket)
+            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+            out.write(
+                submitHeader(
+                    seqnum = 40, direction = Protocol.DIR_IN, ep = 2, length = 8, packets = 1,
+                ),
+            )
+            out.write(isoDescriptors(0 to 8))
+            out.flush()
+            assertTrue(submitted.await(2, TimeUnit.SECONDS))
+
+            val unlink = Wire.buffer(Protocol.URB_HEADER_SIZE)
+            unlink.putInt(Protocol.CMD_UNLINK)
+            unlink.putInt(41)                         // unlink request seqnum
+            unlink.putInt(Protocol.devid(1, 4))
+            unlink.putInt(Protocol.DIR_OUT)
+            unlink.putInt(0)
+            unlink.putInt(40)                         // target seqnum
+            out.write(unlink.array())
+            out.flush()
+
+            // No reply may be sent before the cancelled URB completes.
+            socket.soTimeout = 150
+            try {
+                assertEquals("no early unlink reply", -1, input.read())
+            } catch (e: SocketTimeoutException) {
+                // expected: nothing yet
+            }
+            assertEquals(listOf(40), backend.discards)
+
+            val cancelled = IsoOutcome(
+                status = -104,
+                actualLength = 0,
+                errorCount = 1,
+                packets = listOf(IsoPacketOutcome(0, 8, 0, -104)),
+                data = ByteArray(0),
+            )
+            Thread { complete.get()(cancelled) }.apply { start(); join(2000) }
+
+            socket.soTimeout = 2000
+            val reply = readRetUnlink(input)
+            assertEquals(Protocol.RET_UNLINK, reply.first)
+            assertEquals(41, reply.second)
+            assertEquals(-104, reply.third)
+
+            // The original URB must not also be answered with RET_SUBMIT.
+            socket.soTimeout = 150
+            try {
+                assertEquals("no RET_SUBMIT after RET_UNLINK", -1, input.read())
+            } catch (e: SocketTimeoutException) {
+                // expected: silence
+            }
         }
     }
 

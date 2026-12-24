@@ -65,6 +65,16 @@ object Protocol {
     /** Every URB-phase header is a fixed 48 bytes: basic(20) + body(28). */
     const val URB_HEADER_SIZE = 48
 
+    /**
+     * offset(4) + length(4) + actual_length(4) + status(4). Isochronous URBs
+     * carry one of these per packet after the transfer buffer (OUT) or
+     * straight after the header (IN).
+     */
+    const val ISO_PACKET_DESCRIPTOR_SIZE = 16
+
+    /** Matches USBIP_MAX_ISO_PACKETS in the Linux client and usbip-win2. */
+    const val MAX_ISO_PACKETS = 1024
+
     const val PATH_LEN = 256
     const val BUSID_LEN = 32
 
