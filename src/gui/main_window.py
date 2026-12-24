@@ -61,7 +61,9 @@ class MainWindow(QMainWindow):
 
         # Core components
         self.config = ConfigManager()
-        self.usbip = USBIPWrapper()
+        # The wrapper receives the config so Windows attaches are routed
+        # through the in-process low-latency proxy (127.0.0.1:3240).
+        self.usbip = USBIPWrapper(self.config)
         self.discovery = ServerDiscovery()
         self.server_discovered.connect(self.on_server_discovered)
 
@@ -425,6 +427,15 @@ class MainWindow(QMainWindow):
             }
         """)
 
+    def _stop_local_proxy(self):
+        """Stop the in-process low-latency proxy (no-op if never started)."""
+        try:
+            from src.core.local_proxy import get_proxy_manager
+
+            get_proxy_manager().stop()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+            logger.debug(f"Stopping local proxy raised: {exc}")
+
     def show_from_tray(self):
         """Show window from system tray"""
         self.show()
@@ -449,6 +460,10 @@ class MainWindow(QMainWindow):
             self.tray.hide()
 
         self._persist_state()
+
+        # Stop the in-process proxy; its loopback socket is what keeps the
+        # attached USB/IP device alive, so this is a clean disconnect.
+        self._stop_local_proxy()
 
         # Let in-flight background work finish before Qt tears down, otherwise
         # pool threads emit into destroyed objects.
@@ -545,6 +560,7 @@ class MainWindow(QMainWindow):
             self.refresh_timer.stop()
 
             self._persist_state()
+            self._stop_local_proxy()
 
             logger.info("Application closing")
             event.accept()

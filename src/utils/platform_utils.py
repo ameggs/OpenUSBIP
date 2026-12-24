@@ -184,12 +184,20 @@ def run_command(cmd: list[str], timeout: int = 10, require_admin: bool = False) 
             return -1, "", windows_support.needs_elevation_message()
 
     try:
+        # A windowed build has no console of its own, so a console program
+        # spawned without this flag gets a fresh console window -- which
+        # flashes on screen. The GUI polls usbip every 15 seconds, so left
+        # alone this is a visible flicker on every refresh.
+        extra = {}
+        if get_platform() == Platform.WINDOWS:
+            extra["creationflags"] = subprocess.CREATE_NO_WINDOW
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            **extra,
         )
     except subprocess.TimeoutExpired:
         return -1, "", "Command timed out"

@@ -54,10 +54,44 @@ class USBDevice:
 class USBIPWrapper:
     """Wrapper for USB/IP command-line tools"""
 
-    def __init__(self):
+    def __init__(self, config=None):
         self.platform = get_platform()
+        # ConfigManager (preferred) or AppConfig; None keeps the plain CLI
+        # behaviour used by tests and by scripts that do not want the shim.
+        self.config = config
         self._usbip_cmd = self._find_usbip_command()
         self._usbipd_cmd = self._find_usbipd_command()
+
+    def _config_value(self, name: str, default=None):
+        source = self.config
+        if source is None:
+            return default
+        inner = getattr(source, "config", None)  # ConfigManager wraps AppConfig
+        if inner is not None and hasattr(inner, name):
+            return getattr(inner, name)
+        if hasattr(source, name):
+            return getattr(source, name)
+        return default
+
+    def _local_proxy_listen(self) -> str:
+        return str(self._config_value("local_proxy_listen", "127.0.0.1:3240"))
+
+    def _should_use_local_proxy(self, host: str) -> bool:
+        """Windows GUI attaches go through the in-process low-latency shim.
+
+        Not applied to loopback targets: those are already the shim (or a
+        server the user deliberately configured there).
+        """
+        if self.platform != Platform.WINDOWS:
+            return False
+        if not self._config_value("local_proxy_enabled", False):
+            return False
+        if not host or host.strip().lower() in {"127.0.0.1", "localhost", "::1", "[::1]"}:
+            return False
+
+        from src.core.local_proxy import proxy_script_path
+
+        return proxy_script_path() is not None
 
     def _find_usbip_command(self) -> str | None:
         """
@@ -244,8 +278,26 @@ class USBIPWrapper:
         if not self._usbip_cmd:
             return False, "usbip command not found"
 
-        # Run: usbip [--tcp-port <port>] attach -r <host> -b <busid>
-        cmd = self._base_cmd(port) + ["attach", "-r", host, "-b", busid]
+        attach_host, attach_port = host, port
+        if self._should_use_local_proxy(host):
+            from src.core.local_proxy import get_proxy_manager
+
+            listen = self._local_proxy_listen()
+            ok, detail = get_proxy_manager().ensure(host, port, listen)
+            if not ok:
+                logger.error(f"Local low-latency proxy unavailable: {detail}")
+                return False, f"Local low-latency proxy failed: {detail}"
+            attach_host, port_text = listen.rsplit(":", 1)
+            attach_port = int(port_text)
+
+        # Run: usbip [--tcp-port <port>] attach -r <host> -b <busid> ...
+        cmd = self._base_cmd(attach_port) + ["attach", "-r", attach_host, "-b", busid]
+        if self.platform == Platform.WINDOWS:
+            # --once: a rejected import returns immediately instead of leaving
+            # usbip.exe hanging while the driver retries attach in the
+            # background (the GUI used to time out after 10 s because of that).
+            # low-latency is usbip-win2's lower-overhead receive path.
+            cmd += ["--receive-mode", "low-latency", "--once"]
         returncode, stdout, stderr = run_command(cmd, timeout=10, require_admin=True)
 
         if returncode == 0:
